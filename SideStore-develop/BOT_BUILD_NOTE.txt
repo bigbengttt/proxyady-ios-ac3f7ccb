@@ -1,0 +1,1 @@
+Corrigido: removidos esquemas internos/testes do xcodebuild compartilhado para o bot escolher SideStore/SideStore - Release, não AltBackup.

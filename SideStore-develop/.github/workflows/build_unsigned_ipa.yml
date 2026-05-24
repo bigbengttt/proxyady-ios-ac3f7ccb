@@ -1,0 +1,145 @@
+name: Build IPA Unsigned
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ipa project
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Find project root
+        run: |
+          set -euo pipefail
+          ROOT="$(dirname "$(find "$GITHUB_WORKSPACE" -name 'AltStore.xcodeproj' -type d | head -n 1)")"
+          if [ -z "$ROOT" ] || [ ! -d "$ROOT/AltStore.xcodeproj" ]; then
+            echo "AltStore.xcodeproj nao encontrado"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -print
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "ROOT=$ROOT"
+          ls -la "$ROOT"
+
+      - name: Prepare dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          git submodule sync --recursive || true
+          git submodule update --init --recursive --depth 1 || true
+
+          clone_if_empty() {
+            url="$1"; path="$2"; branch="${3:-}"
+            if [ ! -d "$path" ] || [ -z "$(ls -A "$path" 2>/dev/null || true)" ]; then
+              rm -rf "$path"
+              mkdir -p "$(dirname "$path")"
+              if [ -n "$branch" ]; then
+                git clone --depth 1 --branch "$branch" "$url" "$path" || git clone --depth 1 "$url" "$path"
+              else
+                git clone --depth 1 "$url" "$path"
+              fi
+            fi
+          }
+
+          clone_if_empty https://github.com/rileytestut/Roxas.git Dependencies/Roxas
+          clone_if_empty https://github.com/chockenberry/MarkdownAttributedString.git Dependencies/MarkdownAttributedString
+          clone_if_empty https://github.com/SideStore/AltSign.git Dependencies/AltSign master
+          clone_if_empty https://github.com/SideStore/libimobiledevice.git Dependencies/libimobiledevice
+          clone_if_empty https://github.com/libimobiledevice/libusbmuxd.git Dependencies/libusbmuxd
+          clone_if_empty https://github.com/SideStore/libplist.git Dependencies/libplist
+          clone_if_empty https://github.com/libimobiledevice/libimobiledevice-glue.git Dependencies/libimobiledevice-glue
+          clone_if_empty https://github.com/SideStore/minimuxer.git Dependencies/minimuxer master
+          clone_if_empty https://github.com/SideStore/em_proxy.git Dependencies/em_proxy master
+          clone_if_empty https://github.com/SideStore/apps-v2.json.git Dependencies/apps-v2.json main
+
+      - name: Select Xcode and show schemes
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcodebuild -version
+          xcodebuild -list -project AltStore.xcodeproj
+          test -f AltStore.xcodeproj/xcshareddata/xcschemes/SideStore.xcscheme
+
+      - name: Clean and resolve packages
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          rm -rf Build DerivedData Payload *.ipa build-xcode.log
+          xcodebuild -resolvePackageDependencies \
+            -project AltStore.xcodeproj \
+            -scheme SideStore \
+            -clonedSourcePackagesDirPath "$PWD/Build/Packages" \
+            | tee resolve.log
+
+      - name: Build app unsigned
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project AltStore.xcodeproj \
+            -scheme SideStore \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/DerivedData" \
+            -clonedSourcePackagesDirPath "$PWD/Build/Packages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            | tee build-xcode.log
+
+      - name: Package IPA
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find "$PWD/DerivedData/Build/Products" -name '*.app' -type d | grep -E '/Release-iphoneos/' | head -n 1 || true)"
+          if [ -z "$APP_PATH" ]; then
+            APP_PATH="$(find "$PWD" -name '*.app' -type d | head -n 1 || true)"
+          fi
+          if [ -z "$APP_PATH" ]; then
+            echo "ERRO: nenhum .app foi gerado" >&2
+            find "$PWD/DerivedData/Build/Products" -maxdepth 5 -print 2>/dev/null || true
+            exit 1
+          fi
+          echo "APP_PATH=$APP_PATH"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist"
+          EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          test -f "$APP_PATH/$EXECUTABLE"
+          rm -rf Payload SideStore-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          /usr/bin/zip -qry SideStore-unsigned.ipa Payload
+          ls -lh SideStore-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SideStore-unsigned-ipa
+          path: |
+            ${{ env.PROJECT_ROOT }}/SideStore-unsigned.ipa
+            ${{ env.PROJECT_ROOT }}/build-xcode.log
+            ${{ env.PROJECT_ROOT }}/resolve.log
+          if-no-files-found: warn

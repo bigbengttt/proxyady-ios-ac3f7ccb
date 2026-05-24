@@ -1,0 +1,72 @@
+name: Build IPA Unsigned
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Prepare dependencies and build unsigned IPA
+        shell: bash
+        run: |
+          set -e
+          ROOT=$(dirname "$(find . -name "AltStore.xcodeproj" -type d | head -n 1)")
+          cd "$ROOT"
+          echo "ROOT=$PWD"
+
+          clone_if_empty() {
+            url="$1"; path="$2"; branch="${3:-}"
+            if [ ! -d "$path" ] || [ -z "$(ls -A "$path" 2>/dev/null || true)" ]; then
+              rm -rf "$path"
+              mkdir -p "$(dirname "$path")"
+              if [ -n "$branch" ]; then
+                git clone --depth 1 --branch "$branch" "$url" "$path" || git clone --depth 1 "$url" "$path"
+              else
+                git clone --depth 1 "$url" "$path"
+              fi
+            fi
+          }
+
+          clone_if_empty https://github.com/rileytestut/Roxas.git Dependencies/Roxas
+          clone_if_empty https://github.com/chockenberry/MarkdownAttributedString.git Dependencies/MarkdownAttributedString
+          clone_if_empty https://github.com/SideStore/libimobiledevice.git Dependencies/libimobiledevice
+          clone_if_empty https://github.com/libimobiledevice/libusbmuxd.git Dependencies/libusbmuxd
+          clone_if_empty https://github.com/SideStore/libplist.git Dependencies/libplist
+          clone_if_empty https://github.com/libimobiledevice/libimobiledevice-glue.git Dependencies/libimobiledevice-glue
+          clone_if_empty https://github.com/SideStore/minimuxer.git Dependencies/minimuxer master
+          clone_if_empty https://github.com/SideStore/em_proxy.git Dependencies/em_proxy master
+          clone_if_empty https://github.com/SideStore/apps-v2.json.git Dependencies/apps-v2.json main
+
+          xcodebuild -list -project AltStore.xcodeproj
+          xcodebuild -resolvePackageDependencies -project AltStore.xcodeproj -scheme SideStore || true
+          xcodebuild build \
+            -project AltStore.xcodeproj \
+            -scheme SideStore \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+          APP=$(find build -type d -name "*.app" | head -n 1)
+          test -n "$APP"
+          rm -rf Payload unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry unsigned.ipa Payload
+          ls -lh unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: '**/*.ipa'
